@@ -102,3 +102,10 @@ Para cada cena: o cliente percebeu sozinho? O que pediu a mais? O que retiraria?
 1. Perfil *Gestor de equipa*: aparece o seletor «Chefia». Só se vê a equipa dessa chefia, sem salários, e as ausências por doença, acidente ou maternidade surgem como «motivo reservado».
 2. **Faltas e licenças**: todo o registo fica «por decidir» e só desconta ou conta depois de aprovado por outro utilizador. Recusar exige justificação (também nas férias). O RH pode registar uma «excepção autorizada», que fica assinalada.
 3. **Rescisão**: *RH* propõe → *Finanças* aprova → *Administrador* aplica (só aí contabiliza). Despedimento disciplinar e por motivos objectivos mostram «Não suportado; requer análise manual».
+
+## Cena extra: faltas seguidas, advertências e atestados (8 min, opcional)
+
+1. Perfil *Recursos Humanos* › **Início**: aparece o alerta «João Kiala não compareceu há 2 dias úteis seguidos», com gravidade, responsável, fonte e instrução. *Propor medida*: o sistema sugere a da escala (advertência verbal, depois escrita, suspensão, processo disciplinar).
+2. *Administrador* aprova (quem propôs não aprova). Se a medida for escrita ou mais grave, o RH regista antes a **audição do trabalhador**. Só então se aplica. Nada é aplicado sozinho.
+3. **Tempo e Férias › Atestados médicos**: o RH anexa o ficheiro (PDF, PNG ou JPG). Enquanto está por decidir, os dias não contam como falta. Outro utilizador **aceita** (cria a ausência por doença aprovada) ou **rejeita** com motivo (os dias voltam a contar).
+4. O limite de dias e a escala de medidas mudam-se em **Regras fiscais e laborais**, com aprovação. São valores de demonstração, não homologados.

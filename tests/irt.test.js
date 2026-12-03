@@ -785,3 +785,105 @@ test('histórico regista a data de registo além da efectiva (alteração retroa
   const h = eq.history[eq.history.length - 1];
   assert.equal(h.date, '2026-10-01'); assert.ok(h.reg && h.reg >= h.date);
 });
+
+// --- Faltas seguidas, advertências e atestados médicos ---
+// 2026-12-03 é quinta-feira. Dias úteis anteriores: qua 02, ter 01, seg 30/11, sex 27/11.
+const NOW = '2026-12-03';
+const comPresencas = () => {
+  const x = mkEquipa();
+  ['2026-11-25', '2026-11-26'].forEach(dt => Core.logAttendance(x.d, RHu, { empId: x.eq.id, date: dt, in: '08:00', out: '17:00' }));
+  return x;
+};
+
+test('2 dias úteis seguidos sem justificação geram alerta; 1 dia não', () => {
+  const { d, eq } = comPresencas();
+  Core.logAttendance(d, RHu, { empId: eq.id, date: '2026-12-01', in: '08:00', out: '17:00' });
+  assert.equal(Core.absenceRun(d, eq.id, NOW).days, 1);
+  assert.ok(!Core.hrAlerts(d, NOW).some(a => a.kind === 'absence'));
+  const x2 = comPresencas();
+  const r = Core.absenceRun(x2.d, x2.eq.id, NOW);
+  assert.equal(r.days, 4); assert.deepEqual(r.dates.slice(-2), ['2026-12-01', '2026-12-02']);
+  const al = Core.hrAlerts(x2.d, NOW).find(a => a.kind === 'absence');
+  assert.ok(al && /não compareceu há 4 dias úteis/.test(al.text)); assert.equal(al.owner, 'Gestor de RH'); assert.equal(al.severity, 'alta');
+});
+
+test('fins-de-semana e feriados não interrompem a contagem; sem controlo de assiduidade não há alerta', () => {
+  const { d, eq } = mkEquipa();
+  assert.equal(Core.absenceRun(d, eq.id, NOW), null, 'sem registos de ponto não se avalia');
+  Core.logAttendance(d, RHu, { empId: eq.id, date: '2026-11-25', in: '08:00', out: '17:00' });
+  const r = Core.absenceRun(d, eq.id, NOW);
+  assert.ok(!r.dates.includes('2026-11-28') && !r.dates.includes('2026-11-29'), 'sábado e domingo não contam');
+  assert.ok(r.dates.includes('2026-11-27') && r.dates.includes('2026-11-30'));
+});
+
+test('ausência pedida, férias ou atestado interrompem o alerta', () => {
+  const { d, eq } = comPresencas();
+  Core.addLeave(d, RHu, { empId: eq.id, type: 'formacao', start: '2026-11-27', end: '2026-12-02', proof: true });
+  assert.equal(Core.absenceRun(d, eq.id, NOW).days, 0);
+});
+
+test('atestado: por decidir cobre os dias; rejeitado volta a contar; aceite cria doença aprovada', () => {
+  const { d, eq } = comPresencas();
+  const f = { empId: eq.id, from: '2026-11-27', to: '2026-12-02', issuer: 'Clínica Girassol', fileName: 'a.pdf', fileType: 'application/pdf', fileData: 'data:application/pdf;base64,AAAA' };
+  assert.throws(() => Core.certAdd(d, G({ id: 'x' }), f), /Só o RH/);
+  assert.throws(() => Core.certAdd(d, RHu, { ...f, fileType: 'text/html' }), /PDF, PNG ou JPG/);
+  assert.throws(() => Core.certAdd(d, RHu, { ...f, issuer: '' }), /unidade de saúde/);
+  assert.throws(() => Core.certAdd(d, RHu, { ...f, fileData: 'data:application/pdf;base64,' + 'A'.repeat(800000) }), /demasiado grande/);
+  const c = Core.certAdd(d, RHu, f);
+  assert.equal(Core.absenceRun(d, eq.id, NOW).days, 0, 'por decidir não conta como falta');
+  assert.ok(Core.hrAlerts(d, NOW).some(a => /Atestado por decidir/.test(a.text)));
+  assert.throws(() => Core.certDecide(d, RHu, c.id, true, ''), /Segregação/);
+  assert.throws(() => Core.certDecide(d, ADMu, c.id, false, ''), /motivo da rejeição/);
+  Core.certDecide(d, ADMu, c.id, false, 'Atestado sem carimbo');
+  assert.equal(c.status, 'rejeitado'); assert.ok(Core.absenceRun(d, eq.id, NOW).days >= 2, 'rejeitado: os dias voltam a contar');
+  const c2 = Core.certAdd(d, RHu, f);
+  const l = Core.certDecide(d, ADMu, c2.id, true, '') && d.leaves.find(x => x.id === c2.leaveId);
+  assert.equal(c2.status, 'aceite'); assert.equal(l.type, 'doenca'); assert.equal(l.status, 'aprovada');
+  assert.throws(() => Core.certDecide(d, ADMu, c2.id, true, ''), /já foi decidido/);
+});
+
+test('escala de medidas: sugere pela reincidência e nunca propõe mais do que a escala', () => {
+  const { d, eq } = comPresencas();
+  assert.equal(Core.sanctionSuggest(d, eq.id, NOW).measure, 'advertencia_verbal');
+  assert.throws(() => Core.sanctionPropose(d, RHu, eq.id, { measure: 'suspensao' }, NOW), /mais grave/);
+  assert.throws(() => Core.sanctionPropose(d, G({ id: 'x' }), eq.id, {}, NOW), /Só o RH/);
+  const s = Core.sanctionPropose(d, RHu, eq.id, {}, NOW);
+  assert.equal(s.measure, 'advertencia_verbal'); assert.equal(s.status, 'proposta');
+  assert.throws(() => Core.sanctionPropose(d, RHu, eq.id, {}, NOW), /em curso/);
+  Core.sanctionStep(d, ADMu, s.id, 'approve', {});
+  Core.sanctionStep(d, ADMu, s.id, 'apply', {}, NOW);
+  assert.equal(Core.sanctionSuggest(d, eq.id, NOW).measure, 'advertencia_escrita', 'a reincidência sobe a escala');
+  assert.equal(Core.sanctionSuggest(d, eq.id, '2028-06-01').measure, 'advertencia_verbal', 'fora da janela de 12 meses volta ao início');
+});
+
+test('medida: quem propõe não aprova; escrita exige audição; processo disciplinar abre caso', () => {
+  const { d, eq } = comPresencas();
+  d.sanctions = [{ id: 'old', empId: eq.id, status: 'aplicada', appliedAt: '2026-10-01' }];
+  const s = Core.sanctionPropose(d, RHu, eq.id, {}, NOW);
+  assert.equal(s.measure, 'advertencia_escrita');
+  assert.throws(() => Core.sanctionStep(d, RHu, s.id, 'approve', {}), /Só o Administrador/);
+  assert.throws(() => Core.sanctionStep(d, { ...ADMu, user: 'Utilizador RH' }, s.id, 'approve', {}), /Segregação/);
+  assert.throws(() => Core.sanctionStep(d, ADMu, s.id, 'apply', {}, NOW), /aprovada/);
+  Core.sanctionStep(d, ADMu, s.id, 'approve', {});
+  assert.throws(() => Core.sanctionStep(d, ADMu, s.id, 'apply', {}, NOW), /audição/);
+  assert.throws(() => Core.sanctionStep(d, RHu, s.id, 'defence', {}), /Registe o que/);
+  Core.sanctionStep(d, RHu, s.id, 'defence', { note: 'Disse que esteve doente, sem atestado.' });
+  Core.sanctionStep(d, ADMu, s.id, 'apply', {}, NOW);
+  assert.equal(s.status, 'aplicada'); assert.ok(eq.history.some(h => h.type === 'disciplina'));
+  const x = comPresencas(); x.d.sanctions = [{ empId: x.eq.id, status: 'aplicada', appliedAt: '2026-10-01' }, { empId: x.eq.id, status: 'aplicada', appliedAt: '2026-10-02' }, { empId: x.eq.id, status: 'aplicada', appliedAt: '2026-10-03' }];
+  const p = Core.sanctionPropose(x.d, RHu, x.eq.id, {}, NOW);
+  assert.equal(p.measure, 'processo_disciplinar');
+  Core.sanctionStep(x.d, ADMu, p.id, 'approve', {}); Core.sanctionStep(x.d, ADMu, p.id, 'defence', { note: 'ouvido' }); Core.sanctionStep(x.d, ADMu, p.id, 'apply', {}, NOW);
+  assert.ok(p.caseId && x.d.cases.some(c => c.id === p.caseId), 'abre processo em Disciplina');
+});
+
+test('a regra de ocorrências segue o ciclo de aprovação e altera o limite do alerta', () => {
+  const { d, eq } = comPresencas();
+  const rl = Core.ruleCreate(d, RHu, { kind: 'disc', label: 'Limite 6', source: 'RI art. 9', from: '2026-12-01', payload: { absenceDays: 6, windowMonths: 12, ladder: ['advertencia_escrita', 'processo_disciplinar'] } });
+  assert.throws(() => Core.ruleCreate(d, RHu, { kind: 'disc', label: 'x', source: 'y', from: '2026-12-01', payload: { absenceDays: 0, windowMonths: 12, ladder: ['advertencia_escrita'] } }), /entre 1 e 10/);
+  assert.throws(() => Core.ruleCreate(d, RHu, { kind: 'disc', label: 'x', source: 'y', from: '2026-12-01', payload: { absenceDays: 2, windowMonths: 12, ladder: ['x'] } }), /medidas válidas/);
+  assert.equal(Core.discRule(d, NOW).payload.absenceDays, 2, 'proposta ainda não vale');
+  Core.ruleStep(d, RHu, rl.id, 'submit', {}, NOW); Core.ruleStep(d, FIN, rl.id, 'approve', { note: 'ok', evidence: 'parecer 1' }, NOW); Core.ruleStep(d, ADMu, rl.id, 'publish', {}, NOW);
+  assert.equal(Core.discRule(d, NOW).payload.absenceDays, 6);
+  assert.ok(!Core.hrAlerts(d, NOW).some(a => a.kind === 'absence'), '4 dias já não chega ao novo limite de 6');
+});

@@ -1018,7 +1018,8 @@ dialog { border-radius: 1rem; box-shadow: 0 24px 60px rgba(8,14,20,.35); }
    * Só regras PUBLICADAS entram no cálculo. Uma regra publicada nunca é editada: cria-se uma nova versão.
    * Segregação: quem propõe não aprova; quem aprovou não publica (se a aprovação dual estiver activa).
    * ==================================================================== */
-  Core.RULE_KINDS = { irt: 'Tabela de IRT', inss: 'Contribuições para a Segurança Social' };
+  Core.RULE_KINDS = { irt: 'Tabela de IRT', inss: 'Contribuições para a Segurança Social', disc: 'Ocorrências e advertências' };
+  Core.MEASURES = { advertencia_verbal: 'Advertência verbal', advertencia_escrita: 'Advertência escrita', suspensao: 'Suspensão com perda de retribuição (a confirmar)', processo_disciplinar: 'Abrir processo disciplinar' };
   Core.RULE_STATES = { proposta: 'Proposta', em_revisao: 'Em revisão', aprovada: 'Aprovada', publicada: 'Publicada', suspensa: 'Suspensa', revogada: 'Revogada' };
   Core.ensureRules = function (d) {
     if (d.rules) return d.rules;
@@ -1061,6 +1062,10 @@ dialog { border-radius: 1rem; box-shadow: 0 24px 60px rgba(8,14,20,.35); }
       });
     } else if (kind === 'inss') {
       ['employee', 'employer'].forEach(function (k) { if (!isFinite(p[k]) || p[k] < 0 || p[k] > 100) throw new Error('Taxa de INSS inválida (' + (k === 'employee' ? 'trabalhador' : 'entidade empregadora') + ').'); });
+    } else if (kind === 'disc') {
+      if (!(Number.isInteger(p.absenceDays) && p.absenceDays >= 1 && p.absenceDays <= 10)) throw new Error('O limite de faltas seguidas tem de ser um número inteiro entre 1 e 10.');
+      if (!(Number.isInteger(p.windowMonths) && p.windowMonths >= 1 && p.windowMonths <= 36)) throw new Error('A janela de reincidência tem de estar entre 1 e 36 meses.');
+      if (!Array.isArray(p.ladder) || !p.ladder.length || p.ladder.some(function (m, i) { return !Core.MEASURES[m] || p.ladder.indexOf(m) !== i; })) throw new Error('A escala de medidas tem de ter medidas válidas, sem repetições.');
     } else throw new Error('Tipo de regra desconhecido.');
   }
   Core.ruleCreate = function (d, ctx, inp) {
@@ -1131,6 +1136,7 @@ dialog { border-radius: 1rem; box-shadow: 0 24px 60px rgba(8,14,20,.35); }
       var o = cur ? Core.irt(b, cur.payload.table) : null, n = Core.irt(b, r.payload.table);
       rows.push({ label: 'Base de IRT ' + b, old: o, now: n, diff: o == null ? null : round2(n - o) });
     });
+    else if (r.kind === 'disc') { rows.push({ label: 'Faltas seguidas para alerta (dias úteis)', old: cur ? cur.payload.absenceDays : null, now: r.payload.absenceDays, diff: cur ? r.payload.absenceDays - cur.payload.absenceDays : null }); }
     else { var b = 300000; rows.push({ label: 'INSS trabalhador sobre ' + b, old: cur ? pct(b, cur.payload.employee) : null, now: pct(b, r.payload.employee), diff: cur ? round2(pct(b, r.payload.employee) - pct(b, cur.payload.employee)) : null }); rows.push({ label: 'INSS patronal sobre ' + b, old: cur ? pct(b, cur.payload.employer) : null, now: pct(b, r.payload.employer), diff: cur ? round2(pct(b, r.payload.employer) - pct(b, cur.payload.employer)) : null }); }
     return { against: cur ? 'v' + cur.version + ' (' + cur.label + ')' : 'sem regra anterior', rows: rows };
   };
@@ -2545,7 +2551,8 @@ dialog { border-radius: 1rem; box-shadow: 0 24px 60px rgba(8,14,20,.35); }
   };
   /* RF-054: cada alerta tem gravidade, data, responsável, instrução, fonte e estado. Não altera contratos nem obrigações. */
   Core.decorateAlert = function (d, a, today) {
-    var t = a.text || '', c = /contrato/i.test(t) ? ['Técnico de RH', 'RF-022 · Contratos', 'Decidir renovação ou cessação. O sistema não altera o vínculo.']
+    var t = a.text || '', c = /compareceu|atestado/i.test(t) ? ['Gestor de RH', 'Assiduidade · regra de ocorrências', 'Contactar o colaborador; registar justificação ou atestado, ou propor a medida sugerida. O sistema não pune sozinho.']
+      : /contrato/i.test(t) ? ['Técnico de RH', 'RF-022 · Contratos', 'Decidir renovação ou cessação. O sistema não altera o vínculo.']
       : /mínimo/i.test(t) ? ['Técnico de RH', 'LEG-04 · Salário mínimo', 'Rever o enquadramento aplicável e corrigir a remuneração.']
       : /f[ée]rias/i.test(t) ? ['Chefia ou RH', 'RF-032 · Férias', 'Marcar as férias ou decidir o pedido.']
       : /exame|aptid/i.test(t) ? ['Segurança e saúde', 'Aptidão médica', 'Agendar o exame antes do prazo.']
@@ -2626,6 +2633,120 @@ dialog { border-radius: 1rem; box-shadow: 0 24px 60px rgba(8,14,20,.35); }
     (d.setup = d.setup || {})[key] = { by: ctx.user, ts: ctx.now || '' };
     audit(d, ctx, 'Configuração inicial', 'Passo confirmado: ' + key);
   };
+
+  /* ====================================================================
+   * FALTAS SEGUIDAS, ADVERTÊNCIAS E ATESTADOS MÉDICOS
+   * O sistema alerta e propõe; quem decide e aplica é uma pessoa do RH, com aprovação (RF-054, §6.4).
+   * ==================================================================== */
+  var DISC_DEFAULT = { absenceDays: 2, windowMonths: 12, ladder: ['advertencia_verbal', 'advertencia_escrita', 'suspensao', 'processo_disciplinar'] };
+  Core.discRule = function (d, today) {
+    Core.ensureRules(d);
+    if (!d.rules.some(function (r) { return r.kind === 'disc'; })) d.rules.push({ id: 'rdisc1', kind: 'disc', version: 1, label: 'Faltas injustificadas seguidas: alerta e escala de medidas', source: 'Regulamento interno do cliente (a definir) e Lei n.º 12/23 (LGT)', from: '2026-01-01', status: 'publicada', payload: JSON.parse(JSON.stringify(DISC_DEFAULT)), author: 'Carga inicial', reviewer: 'Carga inicial', publisher: 'Carga inicial', evidence: '', demo: true, leg: 'LEG-01', article: '', excerpt: '', population: 'Todos os colaboradores', conditions: '', to: '', owner: 'Carga inicial', reviewDate: '', tests: '', history: [{ ts: '', user: 'Carga inicial', role: '', action: 'publicada', note: 'Valores de demonstração, ainda não homologados.' }] });
+    return Core.activeRule(d, 'disc', (today || Core.todayISO()).slice(0, 7)) || { payload: DISC_DEFAULT, none: true };
+  };
+  /* Faltas injustificadas seguidas até ontem. Dias cobertos por presença, férias, ausência pedida ou aprovada, ou atestado por decidir ou aceite interrompem a contagem.
+     Só se avalia quem tem controlo de assiduidade (algum registo nos últimos 60 dias). */
+  Core.absenceRun = function (d, empId, today) {
+    var e = Core.findEmployee(d, empId); if (!e || e.termination) return null;
+    var from = Core.addDays(today, -60);
+    if (!d.attendance.some(function (a) { return a.empId === empId && a.date >= from && a.date < today; })) return null;
+    var dates = [];
+    for (var x = Core.addDays(today, -1); x >= from && x >= (e.admission || '0000-00-00'); x = Core.addDays(x, -1)) {
+      if (Core.dayKind(d, x) !== 'util') continue;
+      if (d.attendance.some(function (a) { return a.empId === empId && a.date === x; })) break;
+      var cov = (d.leaves || []).some(function (l) { return l.empId === empId && l.status !== 'recusada' && x >= l.start && x <= l.end; }) ||
+        (d.vacations || []).some(function (v) { return v.empId === empId && (v.status === 'aprovada' || v.status === 'pedida') && x >= v.start && x <= v.end; }) ||
+        (d.certificates || []).some(function (c) { return c.empId === empId && c.status !== 'rejeitado' && x >= c.from && x <= c.to; });
+      if (cov) break;
+      dates.unshift(x);
+    }
+    return { days: dates.length, dates: dates, start: dates[0] || '', end: dates[dates.length - 1] || '' };
+  };
+  Core.sanctionSuggest = function (d, empId, today) {
+    var rule = Core.discRule(d, today), p = rule.payload, since = Core.addDays(today, -30 * p.windowMonths);
+    var prior = (d.sanctions || []).filter(function (x) { return x.empId === empId && x.status === 'aplicada' && (x.appliedAt || '') >= since; });
+    var idx = Math.min(prior.length, p.ladder.length - 1);
+    return { measure: p.ladder[idx], idx: idx, prior: prior.length, ladder: p.ladder, threshold: p.absenceDays };
+  };
+  Core.sanctionPropose = function (d, ctx, empId, inp, today) {
+    if (['admin', 'rh'].indexOf(ctx.role || 'admin') < 0) throw new Error('Só o RH ou o Administrador propõem medidas.');
+    var e = Core.findEmployee(d, empId); if (!e || e.termination) throw new Error('Colaborador não encontrado ou cessado.');
+    var sg = Core.sanctionSuggest(d, empId, today), run = Core.absenceRun(d, empId, today);
+    if (!run || run.days < sg.threshold) throw new Error('Não há ocorrência que justifique uma medida: faltas injustificadas seguidas abaixo do limite (' + sg.threshold + ' dias úteis).');
+    var measure = inp.measure || sg.measure, mi = sg.ladder.indexOf(measure);
+    if (mi < 0) throw new Error('Medida fora da escala em vigor.');
+    if (mi > sg.idx) throw new Error('A medida não pode ser mais grave do que a sugerida pela escala (' + Core.MEASURES[sg.measure] + ').');
+    if ((d.sanctions || []).some(function (x) { return x.empId === empId && (x.status === 'proposta' || x.status === 'aprovada'); })) throw new Error('Já há uma medida em curso para este colaborador.');
+    d.nextId = (d.nextId || 0) + 1;
+    var s = { id: 'sn' + d.nextId, empId: empId, kind: 'faltas_seguidas', dates: run.dates, measure: measure, suggested: sg.measure, prior: sg.prior, facts: 'Faltas injustificadas em ' + run.days + ' dias úteis seguidos (' + run.start + ' a ' + run.end + ').', status: 'proposta', author: ctx.user, approver: '', applier: '', defence: '', createdAt: today, history: [{ ts: ctx.now || '', user: ctx.user, role: ctx.role || '', action: 'proposta', note: String(inp.note || '').trim() }] };
+    (d.sanctions = d.sanctions || []).push(s);
+    audit(d, ctx, 'Medida disciplinar proposta', e.name + ' · ' + Core.MEASURES[measure] + ' · ' + run.start + ' a ' + run.end);
+    return s;
+  };
+  Core.sanctionStep = function (d, ctx, id, action, input, today) {
+    var s = (d.sanctions || []).find(function (x) { return x.id === id; }), role = ctx.role || 'admin', h = hrp(d.params), note = String((input || {}).note || '').trim();
+    if (!s) throw new Error('Medida não encontrada.');
+    var e = Core.findEmployee(d, s.empId), label = e ? e.name : s.empId;
+    if (action === 'reject') {
+      if (role !== 'admin') throw new Error('Só o Administrador rejeita medidas.');
+      if (['proposta', 'aprovada'].indexOf(s.status) < 0) throw new Error('Esta medida já foi decidida.');
+      if (!note) throw new Error('Indique o motivo da rejeição.');
+      s.status = 'rejeitada';
+    } else if (action === 'approve') {
+      if (role !== 'admin') throw new Error('Só o Administrador aprova medidas.');
+      if (s.status !== 'proposta') throw new Error('Só se aprova uma medida em estado "proposta".');
+      if (h.dualApproval && ctx.user === s.author) throw new Error('Segregação de funções: quem propôs a medida não a pode aprovar.');
+      s.status = 'aprovada'; s.approver = ctx.user;
+    } else if (action === 'defence') {
+      if (['admin', 'rh'].indexOf(role) < 0) throw new Error('Só o RH ou o Administrador registam a audição do trabalhador.');
+      if (s.status !== 'aprovada') throw new Error('A audição regista-se depois de a medida ser aprovada.');
+      if (!note) throw new Error('Registe o que o trabalhador respondeu (ou que foi ouvido e não respondeu).');
+      s.defence = note;
+    } else if (action === 'apply') {
+      if (['admin', 'rh'].indexOf(role) < 0) throw new Error('Só o RH ou o Administrador aplicam medidas.');
+      if (s.status !== 'aprovada') throw new Error('A medida tem de estar aprovada antes de ser aplicada.');
+      if (h.dualApproval && ctx.user === s.author) throw new Error('Segregação de funções: quem propôs a medida não a pode aplicar.');
+      if (s.measure !== 'advertencia_verbal' && !s.defence) throw new Error('Registe primeiro a audição do trabalhador: sem ela só se aplica advertência verbal.');
+      if (s.measure === 'processo_disciplinar') { var c = Core.hrAdd(d, ctx, 'cases', { empId: s.empId, date: today, facts: s.facts }, today); s.caseId = c.id; }
+      s.status = 'aplicada'; s.applier = ctx.user; s.appliedAt = today;
+      if (e) e.history.push({ reg: today, date: today, type: 'disciplina', text: Core.MEASURES[s.measure] + '. ' + s.facts });
+    } else throw new Error('Acção desconhecida.');
+    s.history.push({ ts: ctx.now || '', user: ctx.user, role: role, action: action === 'defence' ? 'audição registada' : s.status, note: note });
+    audit(d, ctx, 'Medida disciplinar: ' + (action === 'defence' ? 'audição' : s.status), label + (note ? ' · ' + note : ''));
+    return s;
+  };
+  /* ----- Atestados médicos: o RH recebe, aceita ou rejeita; aceite gera ausência por doença aprovada ----- */
+  Core.CERT_TYPES = ['application/pdf', 'image/png', 'image/jpeg'];
+  Core.CERT_MAX = 500000;
+  Core.certAdd = function (d, ctx, inp) {
+    if (['admin', 'rh'].indexOf(ctx.role || 'admin') < 0) throw new Error('Só o RH ou o Administrador recebem atestados.');
+    var e = Core.findEmployee(d, inp.empId); if (!e || e.termination) throw new Error('Colaborador não encontrado ou cessado.');
+    if (!Core.isISO(inp.from)) throw new Error('Indique o primeiro dia do atestado.');
+    var to = inp.to || inp.from; if (!Core.isISO(to) || to < inp.from) throw new Error('A data de fim é inválida ou anterior ao início.');
+    if (!String(inp.issuer || '').trim()) throw new Error('Indique a unidade de saúde ou o médico que emitiu.');
+    if (!inp.fileData || !inp.fileName) throw new Error('Anexe o ficheiro do atestado.');
+    if (Core.CERT_TYPES.indexOf(inp.fileType) < 0) throw new Error('O atestado tem de ser PDF, PNG ou JPG.');
+    if (String(inp.fileData).length > Core.CERT_MAX * 1.4) throw new Error('Ficheiro demasiado grande para o protótipo (máximo cerca de 500 KB).');
+    if ((d.certificates || []).some(function (c) { return c.empId === e.id && c.status !== 'rejeitado' && inp.from <= c.to && to >= c.from; })) throw new Error('Já existe um atestado deste colaborador que cobre parte deste período.');
+    d.nextId = (d.nextId || 0) + 1;
+    var c = { id: 'at' + d.nextId, empId: e.id, from: inp.from, to: to, issuer: String(inp.issuer).trim(), note: String(inp.note || '').trim(), fileName: String(inp.fileName), fileType: inp.fileType, fileData: inp.fileData, status: 'recebido', by: ctx.user, receivedAt: (ctx.now || '').slice(0, 10) || Core.todayISO(), decidedBy: '', decisionNote: '', leaveId: '' };
+    (d.certificates = d.certificates || []).push(c);
+    audit(d, ctx, 'Atestado recebido', e.name + ' · ' + inp.from + ' a ' + to);
+    return c;
+  };
+  Core.certDecide = function (d, ctx, id, accept, note) {
+    var c = (d.certificates || []).find(function (x) { return x.id === id; }), h = hrp(d.params);
+    if (!c) throw new Error('Atestado não encontrado.');
+    if (['admin', 'rh'].indexOf(ctx.role || 'admin') < 0) throw new Error('Só o RH ou o Administrador decidem atestados.');
+    if (c.status !== 'recebido') throw new Error('Este atestado já foi decidido.');
+    if (h.dualApproval && ctx.user === c.by) throw new Error('Segregação de funções: quem recebeu o atestado não o decide. Use outro utilizador.');
+    note = String(note || '').trim();
+    if (!accept && !note) throw new Error('Indique o motivo da rejeição do atestado.');
+    if (accept) { var l = Core.addLeave(d, ctx, { empId: c.empId, type: 'doenca', start: c.from, end: c.to, note: 'Atestado ' + c.id, proof: true, exception: 'Atestado aceite ' + c.id }); c.leaveId = l.id; }
+    c.status = accept ? 'aceite' : 'rejeitado'; c.decidedBy = ctx.user; c.decisionNote = note;
+    audit(d, ctx, accept ? 'Atestado aceite' : 'Atestado rejeitado', refNameCore(d, c.empId) + ' · ' + c.from + ' a ' + c.to + (note ? ' · ' + note : ''));
+    return c;
+  };
   Core.hrAlerts = function (d, today) {
     Core.ensureHR(d);
     var out = [], y = Number(today.slice(0, 4)), h = hrp(d.params);
@@ -2643,6 +2764,12 @@ dialog { border-radius: 1rem; box-shadow: 0 24px 60px rgba(8,14,20,.35); }
     d.vacations.filter(function (v) { return v.status === 'pedida'; }).forEach(function (v) { var e = Core.findEmployee(d, v.empId); out.push({ level: 'info', text: 'Pedido de férias por decidir: ' + (e ? e.name : '') + ', ' + v.start + ' a ' + v.end + '.' }); });
     d.requests.filter(function (r) { return r.status === 'aberto'; }).forEach(function (r) { var e = Core.findEmployee(d, r.empId); out.push({ level: 'info', text: 'Pedido ao RH por responder: ' + (e ? e.name : '') + ', ' + r.type + '.' }); });
     Core.remittanceSummary(d, today).filter(function (r) { return r.open > 0 && r.late; }).forEach(function (r) { out.push({ level: 'bad', text: r.kind + ' de ' + r.month + ' por entregar (' + r.open.toFixed(2) + ' Kz), prazo de referência ' + r.deadline + '.' }); });
+    var thr = Core.discRule(d, today).payload.absenceDays;
+    d.employees.filter(function (e) { return !e.termination; }).forEach(function (e) {
+      var run = Core.absenceRun(d, e.id, today);
+      if (run && run.days >= thr) out.push({ level: 'bad', kind: 'absence', empId: e.id, text: e.name + ' não compareceu há ' + run.days + ' dias úteis seguidos (' + run.start + ' a ' + run.end + '), sem justificação nem atestado.' });
+    });
+    (d.certificates || []).filter(function (c) { return c.status === 'recebido'; }).forEach(function (c) { out.push({ level: 'info', text: 'Atestado por decidir: ' + refNameCore(d, c.empId) + ', ' + c.from + ' a ' + c.to + '.' }); });
     return out.map(function (a) { return Core.decorateAlert(d, a, today); });
   };
 
@@ -2848,6 +2975,15 @@ dialog { border-radius: 1rem; box-shadow: 0 24px 60px rgba(8,14,20,.35); }
       try { Core.logAttendance(d, ctx, { empId: maria.id, date: x, 'in': '08:00', out: k < 3 ? '19:00' : '17:00' }); k++; } catch (e) { /* ignora */ }
     }
     try { Core.addLeave(d, ctx, { empId: joao.id, type: 'falta_inj', start: Core.addDays(pm + '-01', 14), end: Core.addDays(pm + '-01', 14), exception: 'Dados de demonstração' }); } catch (e) { /* ignora */ }
+    /* Presenças recentes: a Maria vem todos os dias; o João falta nos dois últimos dias úteis, para mostrar o alerta de faltas seguidas. */
+    var recent = [];
+    for (x = Core.addDays(T, -14); x < T; x = Core.addDays(x, 1)) if (Core.dayKind(d, x) === 'util') recent.push(x);
+    recent.forEach(function (dx, i) {
+      [maria, joao].forEach(function (p) {
+        if (p === joao && i >= recent.length - 2) return;
+        try { Core.logAttendance(d, ctx, { empId: p.id, date: dx, 'in': '08:00', out: '17:00' }); } catch (e) { /* ignora: férias, licença ou dia já registado */ }
+      });
+    });
     var vac = Core.hrAdd(d, ctx, 'vacancies', { title: 'Técnico de contabilidade', deptId: dF.id, openings: 1 }, T);
     Core.hrAdd(d, ctx, 'candidates', { vacancyId: vac.id, name: 'Paulo Mateus', contact: '923000003', stage: 'entrevista', score: 7.5 }, T);
     var co = Core.hrAdd(d, ctx, 'courses', { name: 'SAF-T e facturação electrónica', provider: 'Formador externo', hours: 16, cost: 120000 }, T);
@@ -2898,7 +3034,7 @@ dialog { border-radius: 1rem; box-shadow: 0 24px 60px rgba(8,14,20,.35); }
     Object.keys(d).forEach(function (k) {
       if (!Array.isArray(d[k])) return;
       if (k === 'employees') v[k] = d[k].filter(function (e) { return ids.indexOf(e.id) >= 0; });
-      else if (k === 'payrolls' || k === 'payDrafts' || k === 'deductions' || k === 'terminations' || k === 'rectifications') v[k] = [];
+      else if (k === 'certificates' || k === 'sanctions' || k === 'payrolls' || k === 'payDrafts' || k === 'deductions' || k === 'terminations' || k === 'rectifications') v[k] = [];
       else if (d[k].length && d[k].some(function (x) { return x && x.empId !== undefined; })) {
         v[k] = d[k].filter(function (x) { return !x || x.empId === undefined || ids.indexOf(x.empId) >= 0; });
         if (k === 'leaves') v[k] = v[k].map(function (l) { return Core.isClinicalLeave(l.type) ? Object.assign({}, l, { type: 'reservada', proof: false, note: '' }) : l; });
@@ -3101,6 +3237,8 @@ dialog { border-radius: 1rem; box-shadow: 0 24px 60px rgba(8,14,20,.35); }
     pg('formacao', 'Formação e carreira', 'RH · Desenvolvimento', pageForm, ['admin', 'rh', 'gestor'], W_RH),
     pg('sst', 'Segurança e saúde', 'RH · Segurança', pageSST, W_RH, W_RH),
     pg('disciplina', 'Disciplina', 'RH · Segurança', pageDisc, W_RH, W_RH),
+    pg('ocorrencias', 'Faltas e advertências', 'RH · Segurança', pageOcorr, W_RH, W_RH),
+    pg('atestados', 'Atestados médicos', 'RH · Tempo', pageAtestados, ['admin', 'rh', 'saude'], W_RH),
     pg('pedidos', 'Atendimento', 'RH · Apoio', pagePedidos, W_RH, W_RH),
     pg('portal', 'Portal do trabalhador', 'RH · Apoio', pagePortal, ['trabalhador', 'admin', 'rh'], ['trabalhador', 'admin', 'rh']),
     pg('assistente', 'Assistente de RH', 'RH · Apoio', pageAssist, R_ALL),
@@ -3114,7 +3252,7 @@ dialog { border-radius: 1rem; box-shadow: 0 24px 60px rgba(8,14,20,.35); }
   ];
   function pageById(id) { return PAGES.find(function (p) { return p.id === id; }); }
   /* O auditor tem os mesmos acessos de leitura que a consulta; o profissional de saúde só acede a Segurança e saúde (§4). */
-  function permRole(pid) { return state.role === 'auditor' ? 'consulta' : state.role === 'saude' ? (pid === 'sst' ? 'admin' : '-') : state.role; }
+  function permRole(pid) { return state.role === 'auditor' ? 'consulta' : state.role === 'saude' ? (pid === 'sst' ? 'admin' : pid === 'atestados' ? 'saude' : '-') : state.role; }
   function canRead(p) { return p.read.indexOf(permRole(p.id)) >= 0; }
   function canWritePage(id) { var p = pageById(id); return !!p && p.write.indexOf(permRole(id)) >= 0; }
   function firstPage() { var p = pageById('rhpainel'); if (p && canRead(p)) return p.id; p = PAGES.find(canRead); return p ? p.id : 'painel'; }
@@ -3375,7 +3513,7 @@ dialog { border-radius: 1rem; box-shadow: 0 24px 60px rgba(8,14,20,.35); }
     list = list.slice(0, max || 12);
     var canAck = ['admin', 'rh'].indexOf(state.role) >= 0;
     return list.map(function (a) {
-      var meta = a.owner ? '<div class="alert-meta">Gravidade ' + esc(a.severity) + ' · ' + fdate(a.date) + ' · Responsável: ' + esc(a.owner) + ' · Fonte: ' + esc(a.source) + '<br>Instrução: ' + esc(a.instruction) + (canAck ? ' <button class="btn btn-sm" type="button" data-action="alert-ack" data-on="' + (a.state === 'tratado' ? '0' : '1') + '" data-key="' + esc(a.text) + '">' + (a.state === 'tratado' ? 'Reabrir' : 'Marcar como tratado') + '</button>' : '') + '</div>' : '';
+      var meta = a.owner ? '<div class="alert-meta">Gravidade ' + esc(a.severity) + ' · ' + fdate(a.date) + ' · Responsável: ' + esc(a.owner) + ' · Fonte: ' + esc(a.source) + '<br>Instrução: ' + esc(a.instruction) + (a.kind === 'absence' && canAck ? ' <button class="btn btn-sm btn-primary" type="button" data-action="sanction-new" data-emp="' + esc(a.empId) + '">Propor medida</button>' : '') + (canAck ? ' <button class="btn btn-sm" type="button" data-action="alert-ack" data-on="' + (a.state === 'tratado' ? '0' : '1') + '" data-key="' + esc(a.text) + '">' + (a.state === 'tratado' ? 'Reabrir' : 'Marcar como tratado') + '</button>' : '') + '</div>' : '';
       return '<div class="hint ' + (a.state === 'tratado' ? 'ok' : a.level === 'bad' ? 'bad' : a.level === 'warn' ? 'warn' : 'info') + '">' + esc(a.text) + (a.state === 'tratado' ? ' <em>(tratado por ' + esc(a.ackBy) + ')</em>' : '') + meta + '</div>';
     }).join('');
   }
@@ -3888,6 +4026,41 @@ dialog { border-radius: 1rem; box-shadow: 0 24px 60px rgba(8,14,20,.35); }
     });
     return card('Catálogo de rubricas (RF-040)', '<p class="muted">A incidência de cada rubrica tem versão e vigência. Alterá-la cria uma nova versão que só vale depois da última folha processada; folhas fechadas não mudam. A incidência não se deduz do nome da rubrica.</p>' + table([['Rubrica'], ['Versão'], ['Incidência de IRT'], ['INSS'], ['Em vigor desde'], ['']], rows));
   }
+
+  function pageAtestados() {
+    var d = D(), can = state.role === 'admin' || state.role === 'rh', act = activeEmps();
+    var tone = { recebido: 'info', aceite: 'ok', rejeitado: 'bad' }, lab = { recebido: 'Por decidir', aceite: 'Aceite', rejeitado: 'Rejeitado' };
+    var rows = (d.certificates || []).slice().sort(function (a, b) { return a.from < b.from ? 1 : -1; }).map(function (c) {
+      return '<tr><td>' + esc(refName('employees', c.empId)) + '</td><td>' + fdate(c.from) + (c.to !== c.from ? ' a ' + fdate(c.to) : '') + '</td><td>' + esc(c.issuer) + '</td><td>' + pill(tone[c.status], lab[c.status]) + (c.decisionNote ? '<div class="muted">' + esc(c.decisionNote) + '</div>' : '') + (c.decidedBy ? '<div class="muted">por ' + esc(c.decidedBy) + '</div>' : '') + '</td><td><div class="row-actions"><button class="btn btn-sm" type="button" data-action="cert-view" data-id="' + esc(c.id) + '">Ver ficheiro</button>' +
+        (c.status === 'recebido' && can ? '<button class="btn btn-sm btn-primary" type="button" data-action="cert-act" data-step="accept" data-id="' + esc(c.id) + '">Aceitar</button><button class="btn btn-sm" type="button" data-action="cert-act" data-step="reject" data-id="' + esc(c.id) + '">Rejeitar</button>' : '') + '</div></td></tr>';
+    });
+    var form = act.length ? '<form class="form" data-form="cert-new" novalidate><div class="grid g3">' + field('ce-e', 'Colaborador', '<select id="ce-e" name="empId">' + empOptions(act) + '</select>') + field('ce-f', 'Primeiro dia *', '<input id="ce-f" type="date" name="from">') + field('ce-t', 'Último dia', '<input id="ce-t" type="date" name="to">', 'Em branco: um dia.') +
+      field('ce-i', 'Emitido por (unidade de saúde ou médico) *', '<input id="ce-i" type="text" name="issuer" autocomplete="off">') + field('ce-n', 'Nota', '<input id="ce-n" type="text" name="note" autocomplete="off">') + field('ce-a', 'Ficheiro do atestado (PDF, PNG ou JPG, até 500 KB)', '<input id="ce-a" type="file" name="file" accept="application/pdf,image/png,image/jpeg">') +
+      '</div><div class="actions"><button class="btn btn-primary" type="submit">Anexar atestado</button></div></form>' : '<p class="muted">Sem colaboradores activos.</p>';
+    return pgHead('Atestados médicos', 'O RH anexa o atestado e outro utilizador aceita ou rejeita. Só o aceite gera a ausência por doença aprovada. Enquanto está por decidir, os dias não contam como falta injustificada; se for rejeitado, voltam a contar.') + legalNote() +
+      '<div class="hint warn">Dados de saúde são sensíveis (Lei n.º 22/11). Só o RH, o Administrador e o profissional de saúde acedem a esta página, e a chefia vê apenas «ausência (motivo reservado)». Neste protótipo o ficheiro fica guardado no navegador, sem cifra.</div>' +
+      (can ? card('Anexar atestado', form) : '') + card('Atestados', table([['Colaborador'], ['Período'], ['Emitido por'], ['Estado'], ['']], rows, '', 'Ainda não há atestados.'));
+  }
+  function pageOcorr() {
+    var d = D(), t = today(), rule = Core.discRule(d, t), p = rule.payload, can = state.role === 'admin' || state.role === 'rh';
+    var tone = { proposta: 'info', aprovada: 'warn', aplicada: 'ok', rejeitada: 'bad' };
+    var runs = d.employees.filter(function (e) { return !e.termination; }).map(function (e) { return { e: e, run: Core.absenceRun(d, e.id, t) }; }).filter(function (x) { return x.run && x.run.days >= p.absenceDays; }).map(function (x) {
+      var sg = Core.sanctionSuggest(d, x.e.id, t);
+      return '<tr><td>' + esc(x.e.name) + '</td><td class="num">' + x.run.days + '</td><td>' + fdate(x.run.start) + ' a ' + fdate(x.run.end) + '</td><td>' + esc(Core.MEASURES[sg.measure]) + '<div class="muted">' + sg.prior + ' medida(s) nos últimos ' + p.windowMonths + ' meses</div></td><td>' + (can ? '<button class="btn btn-sm btn-primary" type="button" data-action="sanction-new" data-emp="' + esc(x.e.id) + '">Propor medida</button>' : '') + '</td></tr>';
+    });
+    var btn = function (s, st, lb, pr) { return '<button class="btn btn-sm' + (pr ? ' btn-primary' : '') + '" type="button" data-action="sanction-act" data-step="' + st + '" data-id="' + esc(s.id) + '">' + lb + '</button>'; };
+    var list = (d.sanctions || []).slice().reverse().map(function (s) {
+      var a = '';
+      if (s.status === 'proposta') a = (state.role === 'admin' ? btn(s, 'approve', 'Aprovar', 1) + btn(s, 'reject', 'Rejeitar') : '');
+      if (s.status === 'aprovada' && can) a = (s.measure !== 'advertencia_verbal' && !s.defence ? btn(s, 'defence', 'Registar audição', 1) : btn(s, 'apply', 'Aplicar', 1)) + (state.role === 'admin' ? btn(s, 'reject', 'Rejeitar') : '');
+      return '<tr><td>' + esc(refName('employees', s.empId)) + '</td><td>' + esc(Core.MEASURES[s.measure]) + (s.measure !== s.suggested ? '<div class="muted">sugerida: ' + esc(Core.MEASURES[s.suggested]) + '</div>' : '') + '</td><td>' + esc(s.facts) + (s.defence ? '<div class="muted">Audição: ' + esc(s.defence) + '</div>' : '') + '</td><td>' + pill(tone[s.status], s.status) + '<div class="muted">' + esc(s.author) + (s.approver ? ' → ' + esc(s.approver) : '') + '</div></td><td><div class="row-actions">' + a + '</div></td></tr>';
+    });
+    var ladder = p.ladder.map(function (m, i) { return (i + 1) + '.ª ocorrência: ' + Core.MEASURES[m]; }).join(' · ');
+    return pgHead('Faltas seguidas e advertências', 'O sistema alerta o RH quando um colaborador falta sem justificação ' + p.absenceDays + ' ou mais dias úteis seguidos e sugere a medida da escala. Não aplica nada sozinho: o RH propõe, o Administrador aprova, o trabalhador é ouvido e só então se aplica.') + legalNote() +
+      '<div class="hint warn">Regra em vigor: alerta a partir de ' + p.absenceDays + ' dias úteis; reincidência contada em ' + p.windowMonths + ' meses. ' + esc(ladder) + '. ' + (rule.demo ? 'Valores de demonstração, <strong>não homologados</strong>.' : '') + ' Mudam-se em <a href="#regras">Regras fiscais e laborais</a>, com aprovação. Despedimento por justa causa continua «não suportado; requer análise manual».</div>' +
+      card('Faltas seguidas por justificar', table([['Colaborador'], ['Dias úteis', true], ['Período'], ['Medida sugerida'], ['']], runs, '', 'Nenhum colaborador acima do limite.')) +
+      card('Medidas propostas e aplicadas', table([['Colaborador'], ['Medida'], ['Ocorrência'], ['Estado'], ['']], list, '', 'Ainda não há medidas.'));
+  }
   function pageRegras() {
     var d = D(), rules = Core.ensureRules(d).slice().sort(function (a, b) { return a.kind === b.kind ? b.version - a.version : a.kind < b.kind ? -1 : 1; });
     var tone = { proposta: 'muted', em_revisao: 'info', aprovada: 'warn', publicada: 'ok', suspensa: 'warn', revogada: 'bad' };
@@ -3901,6 +4074,8 @@ dialog { border-radius: 1rem; box-shadow: 0 24px 60px rgba(8,14,20,.35); }
       var hist = '<details><summary>Histórico</summary><ul class="plain">' + r.history.map(function (h) { return '<li>' + esc(h.ts ? h.ts.slice(0, 16).replace('T', ' ') : '') + ' · ' + esc(Core.RULE_STATES[h.action] || h.action) + ' · ' + esc(h.user) + (h.note ? ': ' + esc(h.note) : '') + '</li>'; }).join('') + '</ul></details>';
       return '<tr><td>' + esc(Core.RULE_KINDS[r.kind]) + '<br><span class="mono">v' + r.version + '</span></td><td>' + esc(r.label) + '<br><span class="muted">' + esc(r.source) + '</span>' + (r.demo ? '<br>' + pill('warn', 'Demonstração, não homologada') : '') + ruleMeta(r) + hist + '</td><td>' + fdate(r.from) + (r.to ? '<br><span class="muted">até ' + fdate(r.to) + '</span>' : '') + '</td><td>' + pill(tone[r.status], Core.RULE_STATES[r.status]) + '</td><td class="muted">' + who + '</td><td><div class="row-actions">' + a + '</div></td></tr>';
     });
+    var ms = function (sel) { return Object.keys(Core.MEASURES).map(function (k) { return '<option value="' + k + '"' + (k === sel ? ' selected' : '') + '>' + esc(Core.MEASURES[k]) + '</option>'; }).join(''); }, dl = ['advertencia_verbal', 'advertencia_escrita', 'suspensao', 'processo_disciplinar'];
+    var discForm = '<form class="form" data-form="rule-disc" novalidate><div class="grid g3">' + field('rdd-l', 'Descrição *', '<input id="rdd-l" type="text" name="label">') + field('rdd-s', 'Fonte (regulamento interno, artigo) *', '<input id="rdd-s" type="text" name="source">') + field('rdd-f', 'Em vigor desde *', '<input id="rdd-f" type="date" name="from">') + field('rdd-a', 'Faltas seguidas para alerta (dias úteis)', '<input id="rdd-a" type="number" name="absenceDays" min="1" max="10" value="2">') + field('rdd-w', 'Janela de reincidência (meses)', '<input id="rdd-w" type="number" name="windowMonths" min="1" max="36" value="12">') + '</div><div class="grid g4">' + dl.map(function (m, i) { return field('rdd-m' + i, (i + 1) + '.ª ocorrência', '<select id="rdd-m' + i + '" name="m' + i + '">' + ms(m) + '</select>'); }).join('') + '</div>' + ruleExtra('rdd') + '<div class="actions"><button class="btn btn-primary" type="submit">Registar proposta</button></div></form>';
     var inssForm = '<form class="form" data-form="rule-inss" novalidate><div class="grid g3">' + field('ri-l', 'Descrição *', '<input id="ri-l" type="text" name="label" placeholder="Ex.: Regime geral 2027">') + field('ri-s', 'Fonte (diploma e artigo) *', '<input id="ri-s" type="text" name="source" placeholder="Ex.: Decreto Presidencial n.º …/27, art. …">') + field('ri-f', 'Em vigor desde *', '<input id="ri-f" type="date" name="from">') + field('ri-e', 'Trabalhador (%)', '<input id="ri-e" type="number" name="employee" step="0.01" min="0" max="100">') + field('ri-p', 'Entidade empregadora (%)', '<input id="ri-p" type="number" name="employer" step="0.01" min="0" max="100">') + '</div>' + ruleExtra('ri') + '<div class="actions"><button class="btn btn-primary" type="submit">Registar proposta de INSS</button></div></form>';
     var irtForm = '<form class="form" data-form="irt-table" novalidate><div class="grid g3">' + field('it-l', 'Descrição / referência legal *', '<input id="it-l" type="text" name="label" placeholder="Ex.: Lei n.º …/27, Grupo A">') + field('it-s', 'Fonte (diploma, artigo, ligação) *', '<input id="it-s" type="text" name="source" placeholder="Ex.: Lei do OGE 2027, Anexo I">') + field('it-f', 'Em vigor desde *', '<input id="it-f" type="date" name="from">') + '</div>' +
       field('it-t', 'Escalões, um por linha: limite;taxa;parcela fixa;excesso de', '<textarea id="it-t" name="table" rows="6" placeholder="150000;0;0;0&#10;200000;16;12500;150000&#10;sem;25;2342250;10000000"></textarea>', 'No último escalão escreva «sem» no limite.') +
@@ -3909,7 +4084,7 @@ dialog { border-radius: 1rem; box-shadow: 0 24px 60px rgba(8,14,20,.35); }
       '<div class="hint warn"><strong>Protótipo.</strong> As regras carregadas de início são de demonstração e <strong>não foram homologadas</strong> pelo especialista fiscal. Em produção, nenhuma folha real é processada com regras nesse estado.</div>' +
       (D().params.hr.dualApproval ? '<div class="hint info">Segregação de funções activa: quem propõe não aprova, e quem aprovou não publica. Para simular, mude o perfil no topo: RH propõe, Finanças aprova, Administrador publica.</div>' : '') +
       card('Regras registadas', table([['Tipo'], ['Regra e fonte'], ['Vigência'], ['Estado'], ['Responsáveis'], ['']], rows, '', 'Sem regras.')) +
-      legalCard(d) + rubricCard(d) + card('Propor nova versão de INSS', inssForm) + card('Propor nova tabela de IRT', irtForm);
+      legalCard(d) + rubricCard(d) + card('Propor regra de ocorrências e advertências', discForm) + card('Propor nova versão de INSS', inssForm) + card('Propor nova tabela de IRT', irtForm);
   }
 
   /* ----- Mapas de INSS, IRT, ficheiro bancário e entregas ----- */
@@ -4235,6 +4410,29 @@ dialog { border-radius: 1rem; box-shadow: 0 24px 60px rgba(8,14,20,.35); }
         openDialog('Nova versão · ' + rb.name, dlgForm('rubric-new', id, field('rb-i', 'Incidência de IRT', '<select id="rb-i" name="irt">' + Object.keys(Core.INCIDENCE_IRT).map(function (k) { return '<option value="' + k + '"' + (k === rb.irt ? ' selected' : '') + '>' + esc(Core.INCIDENCE_IRT[k]) + '</option>'; }).join('') + '</select>') +
           field('rb-n', 'INSS', '<select id="rb-n" name="inss"><option value="1"' + (rb.inss ? ' selected' : '') + '>Incide</option><option value="0"' + (rb.inss ? '' : ' selected') + '>Não incide</option></select>') + field('rb-f', 'Em vigor desde *', '<input id="rb-f" type="date" name="from">', 'Tem de ser depois da última folha processada.') + field('rb-s', 'Fonte (diploma, artigo ou parecer) *', '<input id="rb-s" type="text" name="source">'), 'Criar versão')); break;
       }
+      case 'sanction-new': {
+        var se = Core.findEmployee(d, el.dataset.emp); if (!se) break;
+        var sg = Core.sanctionSuggest(d, se.id, today()), sr = Core.absenceRun(d, se.id, today());
+        openDialog('Propor medida · ' + se.name, dlgForm('sanction-new', se.id, '<p>' + (sr ? sr.days + ' dias úteis de falta seguidos (' + fdate(sr.start) + ' a ' + fdate(sr.end) + ').' : 'Sem faltas seguidas.') + '</p><p class="muted">' + sg.prior + ' medida(s) aplicada(s) na janela de reincidência. Medida sugerida pela escala: <strong>' + esc(Core.MEASURES[sg.measure]) + '</strong>.</p>' +
+          field('sn-m', 'Medida (não pode ser mais grave do que a sugerida)', '<select id="sn-m" name="measure">' + sg.ladder.slice(0, sg.idx + 1).map(function (m) { return '<option value="' + m + '"' + (m === sg.measure ? ' selected' : '') + '>' + esc(Core.MEASURES[m]) + '</option>'; }).join('') + '</select>') + field('sn-n', 'Nota', '<textarea id="sn-n" name="note" rows="2"></textarea>') +
+          '<div class="hint warn">Fica «proposta». Falta aprovação do Administrador e a audição do trabalhador antes de aplicar.</div>', 'Propor')); break;
+      }
+      case 'sanction-act': {
+        var sn = (d.sanctions || []).find(function (x) { return x.id === id; }), ss = el.dataset.step; if (!sn) break;
+        var LS = { approve: ['Aprovar a medida', 'Aprovar', 'Nota (opcional)'], reject: ['Rejeitar a medida', 'Rejeitar', 'Motivo *'], defence: ['Registar a audição do trabalhador', 'Registar', 'O que o trabalhador respondeu *'], apply: ['Aplicar a medida', 'Aplicar', 'Nota (opcional)'] }[ss];
+        openDialog(LS[0], dlgForm('sanction-act', id, '<input type="hidden" name="step" value="' + esc(ss) + '"><p>' + esc(refName('employees', sn.empId)) + ' · ' + esc(Core.MEASURES[sn.measure]) + '</p>' + (ss === 'apply' && sn.measure === 'processo_disciplinar' ? '<div class="hint warn">Abre um processo em Disciplina, com nota de culpa e prazo de defesa.</div>' : '') + field('sa-n', LS[2], '<textarea id="sa-n" name="note" rows="2"></textarea>'), LS[1])); break;
+      }
+      case 'cert-view': {
+        var cv = (d.certificates || []).find(function (x) { return x.id === id; }); if (!cv) break;
+        fetch(cv.fileData).then(function (r) { return r.blob(); }).then(function (b) {
+          var u = URL.createObjectURL(b), isImg = cv.fileType.indexOf('image/') === 0;
+          openDialog('Atestado · ' + refName('employees', cv.empId), '<p class="muted">' + esc(cv.fileName) + ' · emitido por ' + esc(cv.issuer) + '</p>' + (isImg ? '<img src="' + u + '" alt="Atestado" style="max-width:100%">' : '<iframe src="' + u + '" title="Atestado" style="width:100%;height:60vh;border:0"></iframe>') + '<div class="actions"><a class="btn" href="' + u + '" download="' + esc(cv.fileName) + '">Descarregar</a><button class="btn btn-primary" type="button" data-action="close-dialog">Fechar</button></div>', true);
+        }); break;
+      }
+      case 'cert-act': {
+        var ct = (d.certificates || []).find(function (x) { return x.id === id; }), cs = el.dataset.step; if (!ct) break;
+        openDialog(cs === 'accept' ? 'Aceitar atestado' : 'Rejeitar atestado', dlgForm('cert-act', id, '<input type="hidden" name="step" value="' + esc(cs) + '"><p>' + esc(refName('employees', ct.empId)) + ' · ' + fdate(ct.from) + ' a ' + fdate(ct.to) + '</p>' + (cs === 'accept' ? '<div class="hint info">Cria a ausência por doença aprovada para este período.</div>' : '<div class="hint warn">Os dias voltam a contar como faltas injustificadas.</div>') + field('ca-n', cs === 'reject' ? 'Motivo da rejeição *' : 'Nota (opcional)', '<textarea id="ca-n" name="note" rows="2"></textarea>'), cs === 'accept' ? 'Aceitar' : 'Rejeitar')); break;
+      }
       case 'alert-ack': run(function () { return Core.alertAck(d, ctx(), el.dataset.key, el.dataset.on === '1'); }, el.dataset.on === '1' ? 'Alerta marcado como tratado.' : 'Alerta reaberto.', true); break;
       case 'leave-act': {
         var lv = (d.leaves || []).find(function (x) { return x.id === id; }), ls = el.dataset.step;
@@ -4291,6 +4489,18 @@ dialog { border-radius: 1rem; box-shadow: 0 24px 60px rgba(8,14,20,.35); }
       case 'rubric-new': runClose(function () { return Core.rubricNewVersion(d, ctx(), id, { irt: v.irt, inss: v.inss === '1', from: v.from, source: v.source }); }, 'Nova versão da rubrica criada.', true); break;
       case 'schedule': run(function () { return Core.scheduleAdd(d, ctx(), { empId: v.empId, from: v.from, startTime: v.startTime, dayHours: v.dayHours, lunchHours: v.lunchHours, weeklyHours: v.weeklyHours }); }, 'Horário definido.', true); break;
       case 'dept-head': run(function () { return Core.deptSetHead(d, ctx(), v.deptId, v.headId, v.from, today()); }, 'Chefia actualizada.'); break;
+      case 'sanction-new': runClose(function () { return Core.sanctionPropose(d, ctx(), id, { measure: v.measure, note: v.note }, today()); }, 'Medida proposta. Falta aprovação.', true); break;
+      case 'sanction-act': runClose(function () { return Core.sanctionStep(d, ctx(), id, v.step, { note: v.note }, today()); }, 'Medida actualizada.', true); break;
+      case 'cert-act': runClose(function () { return Core.certDecide(d, ctx(), id, v.step === 'accept', v.note); }, 'Atestado actualizado.', true); break;
+      case 'cert-new': {
+        var fl = f.querySelector('input[type=file]'), file = fl && fl.files && fl.files[0];
+        if (!file) { toast('Anexe o ficheiro do atestado.', 'bad'); break; }
+        var rd = new FileReader();
+        rd.onload = function () { run(function () { return Core.certAdd(d, ctx(), { empId: v.empId, from: v.from, to: v.to, issuer: v.issuer, note: v.note, fileName: file.name, fileType: file.type, fileData: rd.result }); }, 'Atestado anexado. Falta a decisão.', true); };
+        rd.onerror = function () { toast('Não foi possível ler o ficheiro.', 'bad'); };
+        rd.readAsDataURL(file); break;
+      }
+      case 'rule-disc': run(function () { return Core.ruleCreate(d, ctx(), Object.assign({ kind: 'disc', label: v.label, source: v.source, from: v.from, payload: { absenceDays: Math.round(num(v.absenceDays)), windowMonths: Math.round(num(v.windowMonths)), ladder: [v.m0, v.m1, v.m2, v.m3] } }, ruleExtras(v))); }, 'Proposta registada. Falta rever, aprovar e publicar.'); break;
       case 'leave-act': runClose(function () { return Core.decideLeave(d, ctx(), id, v.step === 'approve', v.note); }, 'Ausência actualizada.'); break;
       case 'vac-no': runClose(function () { return Core.decideVacation(d, ctx(), id, false, v.note); }, 'Férias recusadas.'); break;
       case 'term-act': runClose(function () { return Core.terminationStep(d, ctx(), id, v.step, { note: v.note }, today()); }, 'Cessação actualizada.'); break;
@@ -4440,11 +4650,11 @@ dialog { border-radius: 1rem; box-shadow: 0 24px 60px rgba(8,14,20,.35); }
       { label: 'Organização', icon: 'org', tabs: ['organizacao'] },
       { label: 'Pessoas', icon: 'user', tabs: ['colaboradores', 'recrutamento', 'documentos'] },
       { label: 'Contratos', icon: 'doc', tabs: ['contratos', 'rescisao'] },
-      { label: 'Tempo e Férias', icon: 'clock', tabs: ['assiduidade', 'ponto', 'licencas', 'ferias', 'calendario'] },
+      { label: 'Tempo e Férias', icon: 'clock', tabs: ['assiduidade', 'ponto', 'licencas', 'atestados', 'ferias', 'calendario'] },
       { label: 'Salários', icon: 'wallet', tabs: ['salarios', 'simulador'] },
       { label: 'Obrigações', icon: 'check', tabs: ['obrigacoes', 'mapas'] },
       { label: 'Desenvolvimento', icon: 'chart', tabs: ['desempenho', 'formacao'] },
-      { label: 'Segurança e Saúde', icon: 'shield', tabs: ['sst', 'disciplina'] },
+      { label: 'Segurança e Saúde', icon: 'shield', tabs: ['sst', 'disciplina', 'ocorrencias'] },
       { label: 'Relatórios', icon: 'report', tabs: ['indicadores'] },
       { label: 'Portal e atendimento', icon: 'chat', tabs: ['portal', 'pedidos', 'assistente'] }] },
     { label: 'Contabilidade', icon: 'calc', items: [
@@ -4526,6 +4736,7 @@ dialog { border-radius: 1rem; box-shadow: 0 24px 60px rgba(8,14,20,.35); }
     document.documentElement.removeAttribute('data-theme');
   }
   function render() {
+    if (!state) return; /* o ambiente ainda está a ser preparado */
     if (!ui.year) ui.year = C().fiscalYear;
     var page = pageById(currentPage) || PAGES[0];
     if (!canRead(page)) { currentPage = firstPage(); page = pageById(currentPage); }
